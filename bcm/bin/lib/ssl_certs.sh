@@ -18,9 +18,13 @@
 #                                    dns_cf — DNS-01 через Cloudflare API (CF_Token с
 #                                             правами Zone.DNS:Edit); публичный :80 не
 #                                             нужен, поддерживает wildcard (*.домен)
+#                                  Имена сертификата: DOMAIN и дополнительные из
+#                                  ALT_NAMES (SAN, один сертификат на все имена).
+#                                  Набор имён изменился — перевыпуск без --force.
 #   --deploy                       reloadcmd acme.sh: собрать pem из выпущенного серта,
 #                                  установить локально + разнести на peer-LB + синк
-#                                  состояния acme (учётка/конфиг) на peer'ы
+#                                  состояния acme (учётка/конфиг) и самого клиента
+#                                  acme.sh на peer'ы
 #   --renew [--force]              продление (systemd-timer на обоих LB): работает
 #                                  только на держателе VIP — нет гонки двух выпусков
 #   --status                       сертификаты в certs dir: subject/SAN/срок
@@ -48,6 +52,8 @@ WEB_PEERS="${WEB_PEERS:-}"                # IP web-нод: серт раздаё
                                           # реального серта валидация падает (Socket error [0])
 WEB_CERT="${WEB_CERT:-/etc/nginx/ssl/cert.pem}"   # bitrix-env: cert и key одним pem
 DOMAIN="${DOMAIN:-}"
+ALT_NAMES="${ALT_NAMES:-}"                # дополнительные имена ТОГО ЖЕ сертификата (SAN),
+                                          # через пробел или запятую; [ssl] alt_names
 PORTAL_DOMAIN="${PORTAL_DOMAIN:-}"          # домен портала: только его серт уходит на web-ноды
 LE_EMAIL="${LE_EMAIL:-}"
 VIP="${VIP:-}"
@@ -189,6 +195,42 @@ _acme() {
     "$ACME_BIN" --home "$ACME_HOME" "$@"
 }
 
+# ──── Имена сертификата ───────────────────────────────────────────────────────
+# Нужные имена: DOMAIN первым, затем ALT_NAMES — по одному в строке, в нижнем
+# регистре, без повторов. read -ra, а не `for n in $X`: имя вида *.домен в
+# неквотированном списке раскрылось бы как шаблон файлов.
+_wanted_names() {
+    local -a raw=()
+    local n seen=" "
+    read -ra raw <<< "${DOMAIN} ${ALT_NAMES//,/ }"
+    for n in "${raw[@]}"; do
+        n="${n,,}"
+        [[ "$seen" == *" ${n} "* ]] && continue
+        seen+="${n} "
+        printf '%s\n' "$n"
+    done
+}
+
+# DNS-имена из SAN сертификата — по одному в строке, в нижнем регистре.
+_pem_names() {
+    openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/.*DNS:\([^ ]*\).*/\1/p' | tr '[:upper:]' '[:lower:]'
+}
+
+# Совпадает ли набор имён сертификата с нужным (порядок не важен).
+_names_match() {
+    [[ "$(_pem_names "$1" | sort -u)" == "$(_wanted_names | sort -u)" ]]
+}
+
+# Конфиг домена в состоянии acme.sh (ECC-каталог у 3.x, без суффикса — у RSA).
+_domain_conf() {
+    local d
+    for d in "${ACME_HOME}/${DOMAIN}_ecc" "${ACME_HOME}/${DOMAIN}"; do
+        [[ -f "${d}/${DOMAIN}.conf" ]] && { echo "${d}/${DOMAIN}.conf"; return 0; }
+    done
+    return 1
+}
+
 # ──── Выпуск Let's Encrypt (HTTP-01 standalone или DNS-01 Cloudflare) ─────────
 issue() {
     local force="${1:-}"
@@ -197,26 +239,58 @@ issue() {
     _ensure_acme || return 1
     mkdir -p "$ACME_HOME"
 
-    local args=(--issue -d "$DOMAIN" --server "$ACME_CA" --accountemail "$LE_EMAIL" --log "$LOG_FILE")
+    local -a names=()
+    mapfile -t names < <(_wanted_names)
+    local n names_str="${names[*]}"
+    local args=(--issue)
+    for n in "${names[@]}"; do
+        if [[ "$n" == \** && "$ACME_METHOD" != "dns_cf" ]]; then
+            log "ОШИБКА: имя ${n} — wildcard, а он выпускается только через DNS-01 (Cloudflare)."
+            return 1
+        fi
+        args+=(-d "$n")
+    done
+    args+=(--server "$ACME_CA" --accountemail "$LE_EMAIL" --log "$LOG_FILE")
+
+    # Набор имён изменился (добавили/убрали имя в [ssl] alt_names) — перевыпускаем,
+    # не дожидаясь срока: иначе действующий сертификат считался бы «ещё годным».
+    local cur="${ACME_HOME}/deploy/${DOMAIN}.fullchain.pem"
+    if [[ "$force" != "--force" && -s "$cur" ]] && ! _names_match "$cur"; then
+        log "Набор имён изменился: в сертификате [$(_pem_names "$cur" | sort -u | tr '\n' ' ' | sed 's/ $//')], нужно [${names_str}] — перевыпуск."
+        force="--force"
+    fi
+
+    # ⚠️ acme.sh записывает новый список имён в конфиг домена ДО проверки. Если выпуск
+    # не пройдёт (DNS нового имени не смотрит на VIP), продление по таймеру пошло бы
+    # уже с этим списком и падало до истечения сертификата. Поэтому конфиг домена
+    # сохраняем и при неудаче возвращаем: действующий сертификат продлевается как раньше.
+    local dconf="" dconf_prev=""
+    if dconf=$(_domain_conf); then
+        dconf_prev=$(mktemp /tmp/bcm-acme-conf.XXXXXX)
+        cp -p "$dconf" "$dconf_prev"
+    fi
+
     if [[ "$ACME_METHOD" == "dns_cf" ]]; then
-        _ensure_dnsapi_cf || return 1
+        _ensure_dnsapi_cf || { rm -f "$dconf_prev"; return 1; }
         # Токен обязателен при первом выпуске; при повторных acme.sh берёт
         # SAVED_CF_Token из account.conf (синкается на peer'ы вместе с ACME_HOME).
         if [[ -z "$CF_Token" ]] && ! grep -q '^SAVED_CF_Token=' "${ACME_HOME}/account.conf" 2>/dev/null; then
             log "ОШИБКА: CF_Token не задан в ${ENV_FILE} и не сохранён в account.conf."
             log "Нужен API-токен Cloudflare с правами Zone.DNS:Edit на зону домена (меню 12 → 3)."
+            rm -f "$dconf_prev"
             return 1
         fi
         [[ -n "$CF_Token" ]] && export CF_Token
         args+=(--dns dns_cf)
-        log "Выпуск сертификата ${DOMAIN} (CA: ${ACME_CA}, DNS-01 Cloudflare)..."
+        log "Выпуск сертификата на имена [${names_str}] (CA: ${ACME_CA}, DNS-01 Cloudflare)..."
     else
         if ! command -v socat >/dev/null 2>&1; then
             log "ОШИБКА: socat не установлен (нужен acme.sh --standalone): dnf install -y socat"
+            rm -f "$dconf_prev"
             return 1
         fi
         args+=(--standalone --httpport "$ACME_HTTP_PORT")
-        log "Выпуск сертификата ${DOMAIN} (CA: ${ACME_CA}, HTTP-01 standalone :${ACME_HTTP_PORT})..."
+        log "Выпуск сертификата на имена [${names_str}] (CA: ${ACME_CA}, HTTP-01 standalone :${ACME_HTTP_PORT})..."
     fi
     [[ "$force" == "--force" ]] && args+=(--force)
     _acme "${args[@]}"
@@ -228,10 +302,16 @@ issue() {
         if [[ "$ACME_METHOD" == "dns_cf" ]]; then
             log "Частые причины: токен без прав Zone.DNS:Edit на зону; зона не в Cloudflare."
         else
-            log "Частые причины: DNS ${DOMAIN} не указывает на VIP ${VIP:-?}; :80 закрыт снаружи."
+            log "Частые причины: DNS одного из имён [${names_str}] не указывает на VIP ${VIP:-?}; :80 закрыт снаружи."
+        fi
+        if [[ -n "$dconf_prev" ]]; then
+            cp -p "$dconf_prev" "$dconf" \
+                && log "Конфиг домена в acme возвращён к прежнему: действующий сертификат продлевается с прежним набором имён."
+            rm -f "$dconf_prev"
         fi
         return 1
     fi
+    rm -f "$dconf_prev"
 
     # install-cert фиксирует пути + reloadcmd; acme.sh сам вызовет reloadcmd (--deploy)
     # сейчас и при каждом будущем продлении через --cron.
@@ -242,7 +322,13 @@ issue() {
         --key-file       "${ACME_HOME}/deploy/${DOMAIN}.key.pem" \
         --reloadcmd      "/opt/bcm/bin/lib/ssl_certs.sh --deploy" \
         || { log "ОШИБКА: acme.sh --install-cert."; return 1; }
-    log "Выпуск ${DOMAIN} завершён."
+    # Отдельный pem дополнительного имени (ставили раньше через меню 12 → 2) теперь
+    # лишний: у HAProxy на одно имя оказалось бы два сертификата.
+    for n in "${names[@]:1}"; do
+        [[ -f "${CERT_DIR}/${n/\*/wildcard}.pem" ]] \
+            && log "ВНИМАНИЕ: в ${CERT_DIR} остался отдельный ${n/\*/wildcard}.pem — HAProxy может отдавать его вместо общего сертификата. Уберите файл на всех LB и перечитайте HAProxy."
+    done
+    log "Выпуск завершён: [${names_str}]."
 }
 
 # ──── Серт на web-ноды (локальный nginx :443 для self-check'ов Bitrix) ───────
@@ -299,6 +385,24 @@ _deploy_to_webs() {
     done
 }
 
+# Клиент acme.sh (и dnsapi/ рядом с ним) → на peer-LB, той же версии, что здесь.
+_sync_acme_bin() {
+    local ip="$1" vdir
+    [[ -x "$ACME_BIN" ]] || return 0
+    vdir="$(dirname "$ACME_BIN")"
+    local -a items=("$(basename "$ACME_BIN")")
+    [[ -d "${vdir}/dnsapi" ]] && items+=(dnsapi)
+    tar -C "$vdir" -cf - "${items[@]}" 2>/dev/null \
+        | ssh "${SSH_OPTS[@]}" -i "$SSH_KEY" "root@${ip}" \
+            "mkdir -p '$vdir' && tar -C '$vdir' -xf -" \
+        || log "peer ${ip}: не удалось передать acme.sh (peer скачает его сам при продлении)."
+}
+
+# Есть ли в состоянии acme выпущенные сертификаты (конфиги доменов).
+_has_acme_certs() {
+    compgen -G "${ACME_HOME}/*/*.conf" >/dev/null 2>&1
+}
+
 # ──── Деплой выпущенного серта: локально + на peer-LB + web-ноды ──────────────
 deploy() {
     [[ -z "$DOMAIN" ]] && { log "ОШИБКА: DOMAIN не задан."; return 1; }
@@ -329,6 +433,10 @@ deploy() {
             | ssh "${SSH_OPTS[@]}" -i "$SSH_KEY" "root@${ip}" \
                 "mkdir -p '$ACME_HOME' && tar -C '$ACME_HOME' -xf - && chmod 700 '$ACME_HOME'" \
             || log "peer ${ip}: не удалось синкнуть ${ACME_HOME}."
+        # И сам клиент acme.sh с dnsapi-хуками: он скачивается только на узел выпуска,
+        # а после смены VRRP-master продлевать будет peer — без клиента продление
+        # молча не шло бы (ловили вживую: на втором LB acme.sh не было).
+        _sync_acme_bin "$ip"
     done
 
     install_pem "$pem" "$DOMAIN"
@@ -349,7 +457,18 @@ renew() {
         log "renew: VIP ${VIP:-?} не на этом узле — пропуск (продлевает VRRP-master)."
         return 0
     fi
-    [[ -x "$ACME_BIN" ]] || { log "renew: acme.sh не установлен — пропуск (выпуска ещё не было?)."; return 0; }
+    if [[ ! -x "$ACME_BIN" ]]; then
+        # Клиента нет. Если состояние acme с сертификатами здесь есть (пришло синком
+        # с другого LB), продлевать обязан этот узел — ставим клиент, а не молчим.
+        if ! _has_acme_certs; then
+            log "renew: acme.sh не установлен, выпуска ещё не было — пропуск."
+            return 0
+        fi
+        _ensure_acme || { log "renew: ОШИБКА — acme.sh установить не удалось, продление НЕ выполнено."; return 1; }
+    fi
+    if [[ "$ACME_METHOD" == "dns_cf" ]]; then
+        _ensure_dnsapi_cf || { log "renew: ОШИБКА — нет DNS-хука Cloudflare, продление НЕ выполнено."; return 1; }
+    fi
 
     if [[ "$force" == "--force" ]]; then
         _acme --renew -d "$DOMAIN" --force --log "$LOG_FILE"
@@ -381,18 +500,28 @@ status() {
         else
             days="ИСТЁК"
         fi
-        echo "${p}|$(openssl x509 -in "$p" -noout -subject 2>/dev/null | sed 's/^subject=//')|${end}|${days}"
+        # Дополнительные имена (SAN, кроме CN) — в том же поле, что и subject: формат
+        # строки «файл|subject|срок|флаг» разбирает меню 12, число полей не меняем.
+        local subj cn extra
+        subj=$(openssl x509 -in "$p" -noout -subject 2>/dev/null | sed 's/^subject=//')
+        cn=$(openssl x509 -in "$p" -noout -subject -nameopt RFC2253 2>/dev/null \
+             | sed -n 's/.*CN=\([^,]*\).*/\1/p' | tr '[:upper:]' '[:lower:]')
+        extra=$(_pem_names "$p" | grep -vxF -- "$cn" | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+        echo "${p}|${subj}${extra:+ (+ ${extra})}|${end}|${days}"
     done
     [[ $found -eq 0 ]] && echo "(в ${CERT_DIR} нет сертификатов)"
     return 0
 }
 
-case "${1:-}" in
-    --install-pem) shift; install_pem "$@" ;;
-    --issue)       shift; issue "${1:-}" ;;
-    --deploy)      deploy ;;
-    --renew)       shift; renew "${1:-}" ;;
-    --status)      status ;;
-    *) echo "usage: $0 {--install-pem <pem> [domain]|--issue [--force]|--deploy|--renew [--force]|--status}" >&2
-       exit 2 ;;
-esac
+# Под source (tests/ssl_names_test.sh) — только функции, без диспетчера.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    case "${1:-}" in
+        --install-pem) shift; install_pem "$@" ;;
+        --issue)       shift; issue "${1:-}" ;;
+        --deploy)      deploy ;;
+        --renew)       shift; renew "${1:-}" ;;
+        --status)      status ;;
+        *) echo "usage: $0 {--install-pem <pem> [domain]|--issue [--force]|--deploy|--renew [--force]|--status}" >&2
+           exit 2 ;;
+    esac
+fi

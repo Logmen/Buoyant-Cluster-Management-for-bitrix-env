@@ -902,8 +902,11 @@ write_conf() {
     #   • [s3_upload] внешнего провайдера (меню 11 → подключить внешнее S3) —
     #     своего слоя S3 нет, и без переноса кластер «забыл» бы хранилище;
     #   • [lsyncd] upload_mirror — явное решение оператора по зеркалу /upload.
-    local preserved_s3="" preserved_backup="" mirror_mode
+    local preserved_s3="" preserved_backup="" preserved_alt_names mirror_mode
     mirror_mode="$(upload_mirror_mode)"
+    #   • [ssl] alt_names — дополнительные имена сертификата Let's Encrypt (меню 12 → 3):
+    #     без переноса следующий выпуск из меню молча убрал бы их из сертификата.
+    preserved_alt_names="$(_conf_read_key ssl alt_names)"
     if [[ "$(_conf_read_key s3_upload provider)" == "external" ]]; then
         preserved_s3="$(_conf_read_section s3_upload)"
         log_info "Внешнее S3-хранилище в cluster.conf сохраняется при перезаписи."
@@ -1099,6 +1102,9 @@ acme_http_port = ${ACME_HTTP_PORT}
 acme_ca = letsencrypt
 # acme_method: http (HTTP-01 через acme_backend) | dns_cf (DNS-01 Cloudflare, токен из меню 12)
 acme_method = http
+# alt_names: дополнительные имена ТОГО ЖЕ сертификата Let's Encrypt (SAN), через запятую —
+# другие адреса этого же портала. Задаются в меню 12 → 3; DNS каждого имени должен вести на VIP.
+alt_names = ${preserved_alt_names}
 
 EOF
 
@@ -3638,6 +3644,11 @@ configure_ssl_renew() {
     done
     web_ips_list="${web_ips_list% }"
 
+    # Дополнительные имена сертификата ([ssl] alt_names, перенесены при перезаписи
+    # cluster.conf) — в env через пробел.
+    local alt_names_env
+    alt_names_env="$(_conf_read_key ssl alt_names | tr ',' ' ')"
+
     local local_service="/tmp/bcm-cert-renew.service"
     cat > "$local_service" <<'UNIT'
 [Unit]
@@ -3678,6 +3689,7 @@ SELF_IP="${ip}"
 LB_PEERS="${lb_ips_list}"
 WEB_PEERS="${web_ips_list}"
 DOMAIN="${PORTAL_DOMAIN}"
+ALT_NAMES="${alt_names_env}"
 LE_EMAIL="${LE_EMAIL}"
 VIP="${VIP}"
 ACME_HTTP_PORT="${ACME_HTTP_PORT}"

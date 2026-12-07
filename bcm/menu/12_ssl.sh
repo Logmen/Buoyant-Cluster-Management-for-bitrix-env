@@ -11,6 +11,8 @@
 # Let's Encrypt: HTTP-01 через acme_backend HAProxy (challenge с VIP:80 доезжает
 # до acme.sh --standalone на любом LB). Продление — systemd-timer bcm-cert-renew
 # на обоих LB (реально продлевает только держатель VIP).
+# Дополнительные имена того же сертификата (SAN) — [ssl] alt_names, задаются в 12 → 3.
+# Не путать с [ssl] extra_domains: это ОТДЕЛЬНЫЕ сертификаты других доменов (12 → 2).
 #
 # ⚠️ Принудительный HTTPS включать ЗДЕСЬ (редирект на HAProxy), а НЕ в админке
 # Bitrix и НЕ через .htsecure: nginx-редирект .htsecure не видит X-Forwarded-Proto
@@ -58,6 +60,28 @@ _ssl_pem_covers() {
 }
 _ssl_email()   { bcm_conf_get ssl le_email 2>/dev/null || echo ""; }
 _ssl_acme_ca() { bcm_conf_get ssl acme_ca 2>/dev/null || echo "letsencrypt"; }
+_ssl_alt_names() { bcm_conf_get ssl alt_names 2>/dev/null || echo ""; }
+
+# Привести введённый список дополнительных имён к виду «a,b,c»: нижний регистр,
+# разделители — запятая/пробел, без повторов и без основного домена.
+# _ssl_alt_normalize <список> <основной домен>; код 1 — в списке недопустимое имя
+# (оно печатается в stdout вместо списка).
+_ssl_alt_normalize() {
+    local main="${2,,}" n out="" seen=","
+    local -a raw=()
+    read -ra raw <<< "${1//,/ }"
+    for n in "${raw[@]}"; do
+        n="${n,,}"
+        if [[ ! "$n" =~ ^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+            printf '%s\n' "$n"
+            return 1
+        fi
+        [[ "$n" == "$main" || "$seen" == *",${n},"* ]] && continue
+        seen+="${n},"
+        out+="${out:+,}${n}"
+    done
+    printf '%s\n' "$out"
+}
 
 # ──── LB-ноды: держатель VIP последним (reload бесшовный, но так безопаснее) ──
 # Выводит по строке: "<node> <ip>"
@@ -88,8 +112,10 @@ _ssl_issue_node() {
 # токен не светится в ps.
 _ssl_push_env() {
     local method="${1:-}" cf_token="${2:-}"
-    local domain email vip lb_ips="" web_ips="" node ip
+    local domain email vip lb_ips="" web_ips="" node ip alt http_port
     domain=$(_ssl_domain); email=$(_ssl_email); vip=$(bcm_get_vip 2>/dev/null || echo "")
+    alt=$(_ssl_alt_names); alt="${alt//,/ }"
+    http_port=$(bcm_conf_get ssl acme_http_port 2>/dev/null || echo "")
     [[ -z "$method" ]] && method=$(bcm_conf_get ssl acme_method 2>/dev/null || echo http)
     for node in "${BCM_NODES_LB[@]}"; do
         lb_ips="${lb_ips}${BCM_NODE_IP[$node]:-} "
@@ -118,9 +144,11 @@ _ssl_push_env() {
             "LB_PEERS=\"${lb_ips}\"" \
             "WEB_PEERS=\"${web_ips}\"" \
             "DOMAIN=\"${domain}\"" \
+            "ALT_NAMES=\"${alt}\"" \
             "PORTAL_DOMAIN=\"$(_ssl_portal_domain)\"" \
             "LE_EMAIL=\"${email}\"" \
             "VIP=\"${vip}\"" \
+            "ACME_HTTP_PORT=\"${http_port:-8402}\"" \
             "ACME_CA=\"$(_ssl_acme_ca)\"" \
             "ACME_METHOD=\"${method}\"" \
             "CF_Token=\"${node_token}\"" \
@@ -172,8 +200,10 @@ systemctl daemon-reload && systemctl enable --now bcm-cert-renew.timer" 2>/dev/n
 _ssl_show_status() {
     bcm_section_header "SSL: статус сертификатов на LB-нодах"
     bcm_info "Домен: $(_ssl_domain || true)  |  режим: $(bcm_conf_get ssl mode 2>/dev/null || echo none)  |  force_https: $(bcm_conf_get ssl force_https 2>/dev/null || echo 0)"
+    local alt; alt=$(_ssl_alt_names)
+    [[ -n "$alt" ]] && bcm_info "Дополнительные имена сертификата Let's Encrypt (SAN): ${alt}"
     local extra; extra=$(bcm_conf_get ssl extra_domains 2>/dev/null || echo "")
-    [[ -n "$extra" ]] && bcm_info "Дополнительные домены (только на LB, по SNI): ${extra}"
+    [[ -n "$extra" ]] && bcm_info "Дополнительные домены с отдельными сертификатами (только на LB, по SNI): ${extra}"
     echo
     local node ip
     for node in "${BCM_NODES_LB[@]}"; do
@@ -339,6 +369,25 @@ _ssl_issue_le() {
         bcm_error "Wildcard-сертификат возможен только через DNS-01 (Cloudflare)."
         bcm_any_key; return
     fi
+
+    # Дополнительные имена того же сертификата (SAN): другие адреса ЭТОГО ЖЕ портала.
+    local cur_alt alt
+    cur_alt=$(_ssl_alt_names)
+    bcm_info "Дополнительные имена в том же сертификате — через запятую (Enter — оставить, «-» — убрать все)."
+    bcm_read_choice "Дополнительные имена [${cur_alt:-нет}]" alt
+    case "${alt:-}" in
+        "") alt="$cur_alt" ;;
+        -)  alt="" ;;
+    esac
+    if ! alt=$(_ssl_alt_normalize "$alt" "$domain"); then
+        bcm_error "Недопустимое имя: ${alt}"
+        bcm_any_key; return
+    fi
+    if [[ "$method" == "http" && ",${alt}" == *",*"* ]]; then
+        bcm_error "Wildcard в дополнительных именах возможен только через DNS-01 (Cloudflare)."
+        bcm_any_key; return
+    fi
+
     bcm_read_choice "E-mail для учётки Let's Encrypt [$(_ssl_email)]" email
     email="${email:-$(_ssl_email)}"
     [[ -z "$email" ]] && { bcm_error "E-mail обязателен."; bcm_any_key; return; }
@@ -357,11 +406,14 @@ _ssl_issue_le() {
     if [[ "$method" == "dns_cf" ]]; then
         bcm_warn "Требования: зона домена обслуживается Cloudflare; у LB есть выход в интернет (API CF + LE)."
     else
-        bcm_warn "Требования: DNS ${domain} → ${vip} (публично) и :80 кластера доступен из интернета."
+        bcm_warn "Требования: DNS ${domain}${alt:+ и каждого из имён ${alt//,/, }} → ${vip} (публично) и :80 кластера доступен из интернета."
     fi
-    bcm_confirm "Запустить выпуск для ${domain} (${method})?" || { bcm_info "Отменено."; bcm_any_key; return; }
+    [[ "$alt" != "$cur_alt" ]] \
+        && bcm_info "Набор имён меняется (было: ${cur_alt:-нет}; станет: ${alt:-нет}) — сертификат будет перевыпущен."
+    bcm_confirm "Запустить выпуск для ${domain}${alt:+ + ${alt//,/, }} (${method})?" || { bcm_info "Отменено."; bcm_any_key; return; }
 
     bcm_conf_set ssl domain "$domain"
+    bcm_conf_set ssl alt_names "$alt"
     bcm_conf_set ssl le_email "$email"
     bcm_conf_set ssl mode "letsencrypt"
     bcm_conf_set ssl acme_method "$method"
@@ -465,6 +517,23 @@ _ssl_check_https() {
         | openssl x509 -noout -subject -issuer -enddate 2>/dev/null \
         | sed 's/^/    /' || bcm_warn "    не удалось получить сертификат с ${vip}:443"
     echo
+    local alt_list n
+    alt_list=$(_ssl_alt_names)
+    if [[ -n "$alt_list" ]]; then
+        bcm_info "Дополнительные имена (SNI → подходит ли отданный сертификат):"
+        local -a alt_arr=()
+        read -ra alt_arr <<< "${alt_list//,/ }"
+        for n in "${alt_arr[@]}"; do
+            [[ "$n" == \** ]] && continue
+            if echo | openssl s_client -connect "${vip}:443" -servername "$n" 2>/dev/null \
+                | openssl x509 -noout -checkhost "$n" 2>/dev/null | grep -q 'does match'; then
+                bcm_info "    ${n}: да"
+            else
+                bcm_warn "    ${n}: НЕТ — сертификат не покрывает имя (перевыпустите: пункт 3)"
+            fi
+        done
+        echo
+    fi
     bcm_info "HTTP-код ответа https://${domain:-$vip}/ (через VIP, без проверки серта):"
     local code
     if [[ -n "$domain" ]]; then
